@@ -40,6 +40,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
@@ -355,22 +356,30 @@ class Session:
 class MiniWebSocket:
     """Pure stdlib websocket client (RFC 6455) for discord gateway communication."""
 
-    def __init__(self, host: str, port: int = 443, path: str = "/") -> None:
-        host_clean = host.replace("wss://", "").replace("https://", "").rstrip("/")
-        if ":" in host_clean:
-            h, p = host_clean.split(":", 1)
-            self.host = h
-            try:
-                self.port = int(p)
-            except ValueError:
-                self.port = port
+    def __init__(self, host: str, port: int = 443, path: str = "/", origin: str = "https://discord.com") -> None:
+        raw = host.strip()
+        if "://" in raw:
+            parsed = urllib.parse.urlsplit(raw)
+            self.host = parsed.hostname or raw
+            self.port = parsed.port or port
         else:
-            self.host = host_clean
-            self.port = port
+            host_clean = raw.rstrip("/")
+            if ":" in host_clean and "/" not in host_clean:
+                h, p = host_clean.split(":", 1)
+                self.host = h
+                try:
+                    self.port = int(p)
+                except ValueError:
+                    self.port = port
+            else:
+                self.host = host_clean.split("/", 1)[0]
+                self.port = port
 
         self.path = path
+        self.origin = origin
         self.sock: ssl.SSLSocket | None = None
         self.closed = True
+        self._buf = bytearray()
         self._lock = threading.RLock()
 
     def connect(self) -> None:
@@ -380,27 +389,36 @@ class MiniWebSocket:
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
 
         host_hdr = self.host if self.port == 443 else f"{self.host}:{self.port}"
-        req = (
-            f"GET {self.path} HTTP/1.1\r\n"
-            f"Host: {host_hdr}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {sec_key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n"
-            f"User-Agent: {USER_AGENT}\r\n\r\n"
-        )
+        headers = [
+            f"GET {self.path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {sec_key}",
+            "Sec-WebSocket-Version: 13",
+            "Pragma: no-cache",
+            "Cache-Control: no-cache",
+        ]
+        if self.origin:
+            headers.append(f"Origin: {self.origin}")
+        headers.append(f"User-Agent: {USER_AGENT}")
+        req = "\r\n".join(headers) + "\r\n\r\n"
         self.sock.sendall(req.encode("utf-8"))
 
         header_data = b""
         while b"\r\n\r\n" not in header_data:
             chunk = self.sock.recv(4096)
             if not chunk:
+                self.close()
                 raise ConnectionError("failed handshake")
             header_data += chunk
 
-        first_line = header_data.split(b"\r\n")[0].decode("utf-8", "ignore")
+        header_part, _, leftover = header_data.partition(b"\r\n\r\n")
+        first_line = header_part.split(b"\r\n")[0].decode("utf-8", "ignore")
         if "101" not in first_line:
-            raise ConnectionError(f"handshake rejected: {first_line}")
+            self.close()
+            raise ConnectionError(f"handshake rejected: {first_line} (wss://{host_hdr}{self.path})")
+        self._buf = bytearray(leftover)
         self.closed = False
 
     def send(self, data: str) -> None:
@@ -454,6 +472,10 @@ class MiniWebSocket:
 
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
+        if self._buf:
+            take = min(n, len(self._buf))
+            buf.extend(self._buf[:take])
+            del self._buf[:take]
         while len(buf) < n:
             chunk = self.sock.recv(n - len(buf))
             if not chunk:
@@ -465,9 +487,10 @@ class MiniWebSocket:
         if self.closed or not self.sock:
             return None
         try:
-            r, _, _ = select.select([self.sock], [], [], timeout)
-            if not r:
-                return None
+            if not self._buf:
+                r, _, _ = select.select([self.sock], [], [], timeout)
+                if not r:
+                    return None
             head = self._recv_exact(2)
         except Exception:
             self.close()
@@ -489,10 +512,26 @@ class MiniWebSocket:
             return {"op": "close", "code": code, "reason": reason}
         if opcode == 0x9:
             try:
+                p_len = head[1] & 0x7F
+                if p_len == 126:
+                    p_len = int.from_bytes(self._recv_exact(2), "big")
+                elif p_len == 127:
+                    p_len = int.from_bytes(self._recv_exact(8), "big")
+                ping_payload = self._recv_exact(p_len) if p_len else b""
                 with self._lock:
                     if self.sock and not self.closed:
-                        pong = bytearray([0x8A, 0x80])
-                        pong.extend(os.urandom(4))
+                        mask_key = os.urandom(4)
+                        pong = bytearray([0x8A])
+                        if p_len <= 125:
+                            pong.append(0x80 | p_len)
+                        elif p_len <= 65535:
+                            pong.append(0x80 | 126)
+                            pong.extend(p_len.to_bytes(2, "big"))
+                        else:
+                            pong.append(0x80 | 127)
+                            pong.extend(p_len.to_bytes(8, "big"))
+                        pong.extend(mask_key)
+                        pong.extend(ping_payload[i] ^ mask_key[i % 4] for i in range(p_len))
                         self.sock.sendall(pong)
             except Exception:
                 self.close()
@@ -873,17 +912,15 @@ class VoiceConnection:
         stream_key: str = "",
         channel_id: str = "",
     ) -> None:
-        cleaned = endpoint.replace("wss://", "").replace("https://", "").rstrip("/")
-        if ":" in cleaned:
-            self.host, port_str = cleaned.split(":", 1)
-            try:
-                self.port = int(port_str)
-            except ValueError:
-                self.port = 443
-        else:
-            self.host = cleaned
-            self.port = 443
+        raw_ep = endpoint.strip()
+        parsed = urllib.parse.urlsplit(raw_ep if "://" in raw_ep else f"wss://{raw_ep}")
+        self.host = parsed.hostname or raw_ep.replace("wss://", "").replace("https://", "").split("/", 1)[0].split(":", 1)[0]
+        self.port = parsed.port or 443
+        self.base_path = parsed.path.rstrip("/")
+        self.base_query = parsed.query
         self.endpoint = f"{self.host}:{self.port}"
+        self.voice_version: int = 8
+        self.seq_ack: int = -1
         self.server_id = server_id
         self.user_id = user_id
         self.session_id = session_id
@@ -954,13 +991,32 @@ class VoiceConnection:
         except Exception:
             pass
 
+    def _build_ws_path(self, version: int) -> str:
+        base = self.base_path if self.base_path else "/"
+        params = [(k, v) for k, v in urllib.parse.parse_qsl(self.base_query, keep_blank_values=True) if k != "v"]
+        params.append(("v", str(version)))
+        return f"{base}?{urllib.parse.urlencode(params)}"
+
     def connect(self) -> bool:
         C = self.console
-        try:
-            self.ws = MiniWebSocket(self.host, port=self.port, path="/?v=7")
-            self.ws.connect()
-        except Exception as exc:
-            C.err(self.label, f"ws connect failed: {exc}")
+        last_exc: Exception | None = None
+        for ver in (8, 9, 7):
+            ws_path = self._build_ws_path(ver)
+            try:
+                ws = MiniWebSocket(self.host, port=self.port, path=ws_path)
+                ws.connect()
+                self.ws = ws
+                self.voice_version = ver
+                self.seq_ack = -1
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if "404" in str(exc):
+                    continue
+                break
+        if last_exc is not None or not self.ws:
+            C.err(self.label, f"ws connect failed: {last_exc}")
             return False
 
         msg = self._recv_op(8, timeout=10)
@@ -976,6 +1032,8 @@ class VoiceConnection:
             "token": self.token,
             "max_dave_protocol_version": 1,
         }
+        if self.voice_version >= 9 and self.channel_id:
+            identify_d["channel_id"] = self.channel_id
         if self.is_stream:
             if self.stream_key:
                 identify_d["stream_key"] = self.stream_key
@@ -1087,6 +1145,11 @@ class VoiceConnection:
                 if self.ws.closed:
                     return None
                 continue
+            if msg.get("seq") is not None:
+                try:
+                    self.seq_ack = int(msg["seq"])
+                except (TypeError, ValueError):
+                    pass
             if msg.get("op") == "close":
                 C = self.console
                 code = msg.get("code")
@@ -1103,7 +1166,11 @@ class VoiceConnection:
         if self.ws and not self.ws.closed:
             try:
                 nonce = int(time.time() * 1000)
-                self.ws.send(json.dumps({"op": 3, "d": nonce}))
+                if self.voice_version >= 8:
+                    payload = {"op": 3, "d": {"t": nonce, "seq_ack": self.seq_ack}}
+                else:
+                    payload = {"op": 3, "d": nonce}
+                self.ws.send(json.dumps(payload))
             except Exception:
                 pass
 
@@ -1150,6 +1217,11 @@ class VoiceConnection:
                     msg = self.ws.recv(timeout=1.0)
                     if not msg:
                         continue
+                    if msg.get("seq") is not None:
+                        try:
+                            self.seq_ack = int(msg["seq"])
+                        except (TypeError, ValueError):
+                            pass
                     op = msg.get("op")
                     if op == 3:
                         self._send_heartbeat()
@@ -1191,8 +1263,13 @@ class VoiceConnection:
                         if raw:
                             if not self.dave_session:
                                 self._init_dave()
-                            b_op = raw[0] if raw[0] in (25, 26, 27, 28, 29, 30) else (raw[2] if len(raw) >= 3 and raw[2] in (25, 26, 27, 28, 29, 30) else None)
-                            offset = 1 if (b_op is not None and raw[0] == b_op) else 3
+                            if self.voice_version >= 8 and len(raw) >= 3:
+                                self.seq_ack = struct.unpack(">H", raw[:2])[0]
+                                b_op = raw[2]
+                                offset = 3
+                            else:
+                                b_op = raw[0] if raw[0] in (25, 26, 27, 28, 29, 30) else (raw[2] if len(raw) >= 3 and raw[2] in (25, 26, 27, 28, 29, 30) else None)
+                                offset = 1 if (b_op is not None and raw[0] == b_op) else 3
                             if b_op == 25 and self.dave_session:
                                 try:
                                     self.dave_session.set_external_sender(raw[offset:])
